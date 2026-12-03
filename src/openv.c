@@ -10,6 +10,9 @@
  *    session starts, as ScriptHookV does.
  *
  * MIT License. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #include <intrin.h>
 #include <stdio.h>
@@ -69,8 +72,13 @@ static uint8_t *scan(const char *name, const char *pattern, int quiet)
     for (const char *p = pattern; *p && n < 128;) {
         while (*p == ' ') p++;
         if (!*p) break;
-        if (p[0] == '?') { mask[n] = 0; bytes[n++] = 0; p += 2; }
-        else { mask[n] = 1; bytes[n++] = (uint8_t)strtoul(p, NULL, 16); p += 2; }
+        if (p[0] == '?') {
+            mask[n] = 0; bytes[n++] = 0;
+            p += p[1] ? 2 : 1;
+        } else {
+            mask[n] = 1; bytes[n++] = (uint8_t)strtoul(p, NULL, 16);
+            p += p[1] ? 2 : 1;
+        }
     }
     uint8_t *hit = NULL;
     int hits = 0;
@@ -348,16 +356,16 @@ static uint64_t *invoke(uint64_t hash)
     if (__builtin_setjmp(g_native_jb) == 0) {
         g_in_native = 1;
         g_nmap[slot].fn(&ctx);
+        for (int i = 0; i < ctx.data_count && i < 4; i++) {      /* copy Vector3 out-args back */
+            float *o = ctx.vec_orig[i];
+            o[0] = ctx.vec_temp[i].x; o[2] = ctx.vec_temp[i].y; o[4] = ctx.vec_temp[i].z;
+        }
         g_in_native = 0;
     } else {
         g_nmap[slot].flags |= NF_DISABLED;
         ov_log("NATIVE: %016llX faulted; disabled for this session", (unsigned long long)hash);
         memset(g_call_ret, 0, sizeof(g_call_ret));
         return g_call_ret;
-    }
-    for (int i = 0; i < ctx.data_count && i < 4; i++) {      /* copy Vector3 out-args back */
-        float *o = ctx.vec_orig[i];
-        o[0] = ctx.vec_temp[i].x; o[2] = ctx.vec_temp[i].y; o[4] = ctx.vec_temp[i].z;
     }
     return g_call_ret;
 }
@@ -368,7 +376,7 @@ typedef struct {
     HMODULE module;
     void (*main)(void);
     void *fiber;
-    DWORD wake;
+    uint64_t wake;
     int done;
 } script_t;
 
@@ -476,10 +484,10 @@ static void tick(void)
         if (g_ready_ticks >= 30) { g_launched = 1; ov_log("TICK: game loaded, launching %ld scripts", g_nscripts); self_check(); }
     }
 
-    DWORD now = GetTickCount();
+    uint64_t now = GetTickCount64();
     for (int i = 0; g_launched && i < g_nscripts; i++) {
         script_t *s = &g_scripts[i];
-        if (s->done || (int32_t)(now - s->wake) < 0) continue;
+        if (s->done || now < s->wake) continue;
         if (!s->fiber && !(s->fiber = CreateFiberEx(0x10000, 0x800000, FIBER_FLAG_FLOAT_SWITCH, script_fiber, s))) {
             ov_log("SCRIPT: CreateFiber failed (%lu)", GetLastError()); s->done = 1; continue;
         }
@@ -608,21 +616,23 @@ static LRESULT CALLBACK ov_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         for (int i = 0; i < g_nkbd; i++)
             if (g_kbd[i]) g_kbd[i]((DWORD)w, l & 0xffff, (l >> 16) & 0xff, (l >> 24) & 1, (l >> 29) & 1, (l >> 30) & 1, up);
     }
-    return CallWindowProcW(g_orig_wndproc, h, msg, w, l);
+    WNDPROC orig = g_orig_wndproc;
+    return orig ? CallWindowProcW(orig, h, msg, w, l) : DefWindowProcW(h, msg, w, l);
 }
 
 static BOOL CALLBACK find_game_window(HWND h, LPARAM out)
 {
     DWORD pid;
-    char title[128];
+    char title[128] = {0};
     GetWindowThreadProcessId(h, &pid);
     if (pid != GetCurrentProcessId() || !IsWindowVisible(h)) return TRUE;
-    GetWindowTextA(h, title, sizeof(title));
+    if (!GetWindowTextA(h, title, sizeof(title))) return TRUE;
     if (strstr(title, "Grand Theft Auto V")) { *(HWND *)out = h; return FALSE; }
     return TRUE;
 }
 
 static HWND g_game_window;
+static HWND g_hooked_hwnd;
 
 static HWND resolve_game_window(void)
 {
@@ -634,14 +644,18 @@ static HWND resolve_game_window(void)
     return h;
 }
 
-/* (re)subclass the game window; the game may recreate it or replace its window procedure */
+/* (re)subclass the game window; the game may recreate it, never re-hook an already-hooked HWND */
 static void attach_keyboard(void)
 {
     HWND h = resolve_game_window();
-    if (!h || GetWindowLongPtrW(h, GWLP_WNDPROC) == (LONG_PTR)ov_wndproc) return;
-    char cls[64];
+    if (!h || h == g_hooked_hwnd || GetWindowLongPtrW(h, GWLP_WNDPROC) == (LONG_PTR)ov_wndproc) return;
+    char cls[64] = {0};
     GetClassNameA(h, cls, sizeof(cls));
-    g_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)ov_wndproc);
+    WNDPROC prev = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)ov_wndproc);
+    if (prev && prev != ov_wndproc) {
+        g_orig_wndproc = prev;
+        g_hooked_hwnd = h;
+    }
     ov_log("INIT: keyboard hooked on window %p class '%s'", h, cls);
 }
 
@@ -768,7 +782,7 @@ void scriptWait(DWORD ms)
     script_t *s = g_current;
     if (!s) { Sleep(ms == MAXDWORD ? INFINITE : ms); return; }   /* called outside a script fiber */
     if (ms == MAXDWORD) s->done = 1;
-    s->wake = GetTickCount() + (ms == MAXDWORD ? 0 : ms);
+    s->wake = GetTickCount64() + (ms == MAXDWORD ? 0ULL : (uint64_t)ms);
     SwitchToFiber(g_main_fiber);
 }
 

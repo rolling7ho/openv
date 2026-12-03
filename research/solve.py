@@ -36,7 +36,7 @@ game = sorted(((int(h, 16), int(x, 16)) for h, x in (l.split('\t') for l in open
 handler = dict(game)
 if '--order' in sys.argv:
     # registration order (research/regorder.py)
-    reg = [int(h, 16) for h, _ in json.load(open(sys.argv[sys.argv.index('--order') + 1]))]
+    reg = [int(h, 16) for h, _ in json.load(open(sys.argv[sys.argv.index('--order') + 1])) if int(h, 16) in handler]
     inreg = set(reg)
     G = reg  # natives registered outside the spine (BUILTIN etc.) are left to the address-order pass
 else:
@@ -153,6 +153,7 @@ def _anchor_lis_chain(order):
 
 def solve(order):
     """anchor-constrained alignment over the full sequence for a namespace order. returns (score, mapping)"""
+    EXACT.clear()
     seq = db_sequence(order)
     chain = _anchor_lis_chain(order)
     total, mapping = 0.0, {}
@@ -165,7 +166,7 @@ def solve(order):
         total += s
         exact = len(us) == len(gs) and len(pairs) == len(us)
         for u, g in pairs: mapping[u] = g; EXACT[u] = exact
-    for _, _, h in chain: mapping[h] = h
+    for h in anchors: mapping[h] = h
     return total, mapping
 
 

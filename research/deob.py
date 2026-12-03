@@ -3,7 +3,7 @@
 # usage: deob.py <dump> <rva hex | native NAME> [max_instructions] [--calls]  (--calls: also descend into direct calls)
 import sys, os, json, capstone, re, collections
 
-RIP = re.compile(r'\[rip ([+-]) (0x[0-9a-f]+)\]')
+RIP = re.compile(r'\[rip(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
 _MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 _DEC_CACHE = {}
 
@@ -11,17 +11,19 @@ _DEC_CACHE = {}
 def _rip_abs_from_str(addr, size, op_str, base=0x140000000):
     m = RIP.search(op_str)
     if not m: return None
-    off = int(m.group(2), 16) * (1 if m.group(1) == '+' else -1)
+    if m.group(1) is None: return addr - base + size
+    off = int(m.group(2), 0) * (1 if m.group(1) == '+' else -1)
     return addr - base + size + off
 
 
 def _disasm_one(dump_buf, pc, base=0x140000000):
-    cached = _DEC_CACHE.get(pc)
-    if cached is not None or pc in _DEC_CACHE:
+    key = (id(dump_buf), base, pc)
+    cached = _DEC_CACHE.get(key)
+    if cached is not None or key in _DEC_CACHE:
         return cached
     ins = next(_MD.disasm_lite(dump_buf[pc:pc + 16], base + pc, 1), None)
     if len(_DEC_CACHE) < 100000:
-        _DEC_CACHE[pc] = ins
+        _DEC_CACHE[key] = ins
     return ins
 
 
@@ -65,7 +67,13 @@ def deob_trace(dump_buf, text_ranges, start, limit=300, calls=False, base=0x1400
             if tramp and pending is not None or (tramp and m == 'push'):
                 if m == 'push':
                     nx = _disasm_one(dump_buf, nxt, base)
-                    if not (nx and nx[2] == 'lea' and 'rip' in nx[3]):
+                    nx2 = _disasm_one(dump_buf, nxt + nx[1], base) if nx else None
+                    is_arxan_tramp = (
+                        nx and nx[2] == 'lea' and 'rip' in nx[3]
+                        and nx2 and nx2[2] == 'xchg' and '[rsp]' in nx2[3]
+                        and nx[3].split(',')[0].strip() == op.strip()
+                    )
+                    if not is_arxan_tramp:
                         lines.append(f'    {pc:08x}  {m} {op}')
                         rows.append((pc, m, op, None))
                         printed += 1
