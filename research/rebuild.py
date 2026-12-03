@@ -2,7 +2,7 @@
 # Runs the whole crossmap pipeline: features -> registration order -> two solves -> merge -> text map.
 # usage: rebuild.py <dump.bin> <natives.tsv> <build e.g. 1158.16> <out.txt> [workdir]
 # Exit status: 0 good map, 2 map too weak to trust, 1 a step failed.
-import sys, os, json, subprocess, collections, time
+import sys, os, json, subprocess, collections, time, concurrent.futures
 
 dump, tsv, build, out = (os.path.abspath(a) if i != 2 else a for i, a in enumerate(sys.argv[1:5]))
 work = sys.argv[5] if len(sys.argv) > 5 else os.path.dirname(os.path.abspath(out))
@@ -23,11 +23,19 @@ def step(msg, *args):
     return r.stdout, time.time() - t
 
 
-step('Reading every native function (the slow part, a few minutes)', 'research/features.py', tsv, w('features.json'))
-o, _ = step('Finding the order the game registers natives in', 'research/regorder.py', dump, 'auto', w('regorder.json'))
-step('Matching natives by position', 'research/solve.py', tsv, w('features.json'), w('crossmap-addr.json'))
-step('Matching natives by registration order', 'research/solve.py', tsv, w('features.json'), w('crossmap-reg.json'),
-     '--order', w('regorder.json'))
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+    f_feat = ex.submit(step, 'Reading every native function', 'research/features.py', tsv, w('features.json'))
+    f_reg = ex.submit(step, 'Finding the order the game registers natives in', 'research/regorder.py', dump, 'auto', w('regorder.json'))
+    f_feat.result()
+    o, _ = f_reg.result()
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+    f_addr = ex.submit(step, 'Matching natives by position', 'research/solve.py', tsv, w('features.json'), w('crossmap-addr.json'))
+    f_reg_s = ex.submit(step, 'Matching natives by registration order', 'research/solve.py', tsv, w('features.json'), w('crossmap-reg.json'),
+                        '--order', w('regorder.json'))
+    f_addr.result()
+    f_reg_s.result()
+
 step('Combining the two', 'research/merge.py', w('crossmap-reg.json'), w('crossmap-addr.json'), w('crossmap-final.json'), build)
 
 nat = json.load(open(w('crossmap-final.json')))['natives']

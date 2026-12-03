@@ -51,11 +51,20 @@ int main(int argc, char **argv)
         SIZE_T len = (BYTE *)mbi.BaseAddress + mbi.RegionSize - (base + off);
         if (off + len > size) len = size - off;
         fprintf(mf, "%08zx %08zx state %lx protect %lx\n", off, len, mbi.State, mbi.Protect);
-        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-            for (SIZE_T o = 0; o < len; o += 0x1000) {
-                SIZE_T chunk = len - o < 0x1000 ? len - o : 0x1000;
-                if (!ReadProcessMemory(p, base + off + o, buf + off + o, chunk, &got)) unread += chunk;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            for (SIZE_T o = 0; o < len;) {
+                SIZE_T chunk = len - o < 0x400000 ? len - o : 0x400000;
+                if (ReadProcessMemory(p, base + off + o, buf + off + o, chunk, &got)) {
+                    o += chunk;
+                    continue;
+                }
+                SIZE_T sub_end = o + chunk;
+                for (; o < sub_end; o += 0x1000) {
+                    SIZE_T page = sub_end - o < 0x1000 ? sub_end - o : 0x1000;
+                    if (!ReadProcessMemory(p, base + off + o, buf + off + o, page, &got)) unread += page;
+                }
             }
+        }
         else unread += len;
         off += len;
     }
