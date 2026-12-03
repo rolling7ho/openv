@@ -27,9 +27,14 @@ else:
 
 calls = set()
 for s, e in TEXT:
-    for m in re.finditer(rb'\xe8', dump[s:e]):
-        o = s + m.start()
-        if o + 5 + struct.unpack_from('<i', dump, o + 1)[0] == REG: calls.add(o)
+    pos = s
+    while True:
+        o = dump.find(b'\xe8', pos, e)
+        if o < 0:
+            break
+        if o + 5 + struct.unpack_from('<i', dump, o + 1)[0] == REG:
+            calls.add(o)
+        pos = o + 1
 print('spine calls', len(calls))
 order = {t: (h, handler) for _, t, h, handler in chunks if t in calls}
 print('sites resolved', len(order))

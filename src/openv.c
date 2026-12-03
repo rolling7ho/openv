@@ -74,12 +74,55 @@ static uint8_t *scan(const char *name, const char *pattern, int quiet)
     }
     uint8_t *hit = NULL;
     int hits = 0;
-    for (size_t i = 0; i + n <= g_text_size; i++) {
-        if (mask[0] && g_text[i] != bytes[0]) continue;
-        int j = 1;
-        while (j < n && (!mask[j] || g_text[i + j] == bytes[j])) j++;
-        if (j == n && !hits++) hit = g_text + i;
+    if (n <= 0 || g_text_size < (size_t)n) {
+        if (!quiet) ov_log("PATTERN: %s: %d matches (need exactly 1)", name, hits);
+        return NULL;
     }
+
+    int best_off = 0, best_len = 0;
+    for (int k = 0; k < n;) {
+        if (!mask[k]) { k++; continue; }
+        int start = k;
+        while (k < n && mask[k]) k++;
+        if (k - start > best_len) { best_off = start; best_len = k - start; }
+    }
+
+    size_t limit = g_text_size - (size_t)n;
+    if (best_len == 0) {
+        hits = (int)(limit + 1);
+        hit = hits == 1 ? g_text : NULL;
+    } else {
+        int anchor_off = best_off;
+        for (int k = best_off; k < best_off + best_len; k++) {
+            uint8_t b = bytes[k];
+            if (b != 0x00 && b != 0xFF && b != 0x48 && b != 0x4C && b != 0x8B && b != 0x89 &&
+                b != 0x90 && b != 0xCC && b != 0xE8 && b != 0xE9 && b != 0x74 && b != 0x75 &&
+                b != 0x85 && b != 0x31) {
+                anchor_off = k;
+                break;
+            }
+        }
+        uint8_t anchor = bytes[anchor_off];
+        for (size_t i = 0; i <= limit;) {
+            const uint8_t *m = memchr(g_text + i + anchor_off, anchor, (limit - i) + 1);
+            if (!m) break;
+            size_t pos = (size_t)(m - g_text) - (size_t)anchor_off;
+            i = pos + 1;
+            const uint8_t *cand = g_text + pos;
+            if (best_len > 1 && memcmp(cand + best_off, bytes + best_off, (size_t)best_len) != 0)
+                continue;
+            int match = 1;
+            for (int k = 0; k < best_off; k++) {
+                if (mask[k] && cand[k] != bytes[k]) { match = 0; break; }
+            }
+            if (!match) continue;
+            for (int k = best_off + best_len; k < n; k++) {
+                if (mask[k] && cand[k] != bytes[k]) { match = 0; break; }
+            }
+            if (match && !hits++) hit = (uint8_t *)cand;
+        }
+    }
+
     if (hits != 1) { if (!quiet) ov_log("PATTERN: %s: %d matches (need exactly 1)", name, hits); return NULL; }
     if (!quiet) ov_log("PATTERN: %s at rva %llx", name, (unsigned long long)(hit - g_base));
     return hit;
@@ -106,21 +149,40 @@ enum {                          /* GtaThread layout (1158.16; verified live, doc
 
 static int resolve_patterns(int quiet)
 {
-    uint8_t *p;
-    if (!(p = scan("scrThread::Run context",
+    static uint8_t *p_ctx, *p_threads, *p_nat;
+    static const char pat_ctx[] =
         "8B 05 ?? ?? ?? ?? 65 48 8B 0C 25 58 00 00 00 48 8B 04 C1 4C 8B A0 ?? ?? ?? ?? 4C 8B 3D ?? ?? ?? ?? "
-        "48 89 B0 ?? ?? ?? ?? 48 89 35 ?? ?? ?? ?? C6 80 ?? ?? ?? ?? 01", quiet))) return 0;
-    G.tls_index = (uint32_t *)rip(p, 2, 6);
-    G.active_off = *(uint32_t *)(p + 22);
-    G.current_thread = (void **)rip(p + 40, 3, 7);
-    G.flag_off = *(uint32_t *)(p + 49);
-    if (!(p = scan("scrThread::sm_Threads",
-        "85 C9 74 ?? 44 0F B7 05 ?? ?? ?? ?? 4D 85 C0 74 ?? 4C 8B 0D ?? ?? ?? ?? 31 D2 66 0F 1F 44 00 00 49 8B 04 D1 39 48 08", quiet))) return 0;
-    G.threads_count = (uint16_t *)rip(p + 4, 4, 8);
-    G.threads = (uint8_t ***)rip(p + 17, 3, 7);
-    if (!(p = scan("native registration table",
-        "48 8D 35 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 BA A6 67 D9 AD FB 34 DE 4E", quiet))) return 0;
-    G.native_table = (uint8_t **)rip(p, 3, 7);
+        "48 89 B0 ?? ?? ?? ?? 48 89 35 ?? ?? ?? ?? C6 80 ?? ?? ?? ?? 01";
+    static const char pat_threads[] =
+        "85 C9 74 ?? 44 0F B7 05 ?? ?? ?? ?? 4D 85 C0 74 ?? 4C 8B 0D ?? ?? ?? ?? 31 D2 66 0F 1F 44 00 00 49 8B 04 D1 39 48 08";
+    static const char pat_nat[] =
+        "48 8D 35 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 BA A6 67 D9 AD FB 34 DE 4E";
+
+    if (!p_ctx) {
+        if (!(p_ctx = scan("scrThread::Run context", pat_ctx, quiet))) return 0;
+        G.tls_index = (uint32_t *)rip(p_ctx, 2, 6);
+        G.active_off = *(uint32_t *)(p_ctx + 22);
+        G.current_thread = (void **)rip(p_ctx + 40, 3, 7);
+        G.flag_off = *(uint32_t *)(p_ctx + 49);
+    } else if (!quiet) {
+        ov_log("PATTERN: %s at rva %llx", "scrThread::Run context", (unsigned long long)(p_ctx - g_base));
+    }
+
+    if (!p_threads) {
+        if (!(p_threads = scan("scrThread::sm_Threads", pat_threads, quiet))) return 0;
+        G.threads_count = (uint16_t *)rip(p_threads + 4, 4, 8);
+        G.threads = (uint8_t ***)rip(p_threads + 17, 3, 7);
+    } else if (!quiet) {
+        ov_log("PATTERN: %s at rva %llx", "scrThread::sm_Threads", (unsigned long long)(p_threads - g_base));
+    }
+
+    if (!p_nat) {
+        if (!(p_nat = scan("native registration table", pat_nat, quiet))) return 0;
+        G.native_table = (uint8_t **)rip(p_nat, 3, 7);
+    } else if (!quiet) {
+        ov_log("PATTERN: %s at rva %llx", "native registration table", (unsigned long long)(p_nat - g_base));
+    }
+
     if (!quiet) ov_log("INIT: tls index %u, active thread +%x, run flag +%x, current thread global rva %llx",
            *G.tls_index, G.active_off, G.flag_off, (unsigned long long)((uint8_t *)G.current_thread - g_base));
     return 1;
@@ -562,13 +624,21 @@ static BOOL CALLBACK find_game_window(HWND h, LPARAM out)
 
 static HWND g_game_window;
 
+static HWND resolve_game_window(void)
+{
+    if (g_game_window && IsWindow(g_game_window) && IsWindowVisible(g_game_window))
+        return g_game_window;
+    HWND h = NULL;
+    EnumWindows(find_game_window, (LPARAM)&h);
+    g_game_window = h;
+    return h;
+}
+
 /* (re)subclass the game window; the game may recreate it or replace its window procedure */
 static void attach_keyboard(void)
 {
-    HWND h = NULL;
-    EnumWindows(find_game_window, (LPARAM)&h);
-    if (!h || (h == g_game_window && GetWindowLongPtrW(h, GWLP_WNDPROC) == (LONG_PTR)ov_wndproc)) return;
-    g_game_window = h;
+    HWND h = resolve_game_window();
+    if (!h || GetWindowLongPtrW(h, GWLP_WNDPROC) == (LONG_PTR)ov_wndproc) return;
     char cls[64];
     GetClassNameA(h, cls, sizeof(cls));
     g_orig_wndproc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)ov_wndproc);
@@ -581,11 +651,11 @@ static void attach_keyboard(void)
 static void fix_window(void)
 {
     static int fixes;
-    HWND h = NULL;
-    EnumWindows(find_game_window, (LPARAM)&h);
+    if (fixes >= 20) return;
+    HWND h = resolve_game_window();
     RECT r;
     MONITORINFO mi = { sizeof(mi) };
-    if (!h || fixes >= 20 || !GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+    if (!h || !GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
         return;
     RECT m = mi.rcMonitor;
     if (abs((r.right - r.left) - (m.right - m.left)) > 2 || abs((r.bottom - r.top) - (m.bottom - m.top)) > 2) return;

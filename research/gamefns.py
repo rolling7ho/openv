@@ -7,10 +7,11 @@
 #                   x = rol(A, k1); p = ~rol(rol(B ^ x, 32), (x & 31) + k2), valid while flag & 1
 # Each comes from code the matching native handler runs, so a game update moves the addresses, not the method.
 # usage: gamefns.py <dump> <crossmap-final.json> <out.txt>
-import sys, os, re, json, struct, subprocess, collections
+import sys, os, re, json, struct, collections
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ['OPENV_DUMP'] = sys.argv[1]; sys.path.insert(0, HERE)
-from image import dump, TEXT
+from image import dump, TEXT, BASE
+from deob import deob_trace
 import capstone
 
 md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
@@ -25,14 +26,14 @@ def rip_abs(ins):
 
 
 def deob(native, n=1500, calls=True):
-    """(address, mnemonic, operands) of the de-obfuscated code a native runs."""
+    """(address, mnemonic, operands, rip_target) of the de-obfuscated code a native runs."""
     if native not in handlers: return []
-    args = [sys.executable, '-I', os.path.join(HERE, 'deob.py'), sys.argv[1], hex(handlers[native]), str(n)]
-    out = subprocess.run(args + (['--calls'] if calls else []), capture_output=True, text=True).stdout
-    rows = []
-    for l in out.splitlines():
-        m = re.match(r'\s+([0-9a-f]{8})  (\S+) ?(.*?)(?:    ; \[(0x[0-9a-f]+)\])?$', l)
-        if m: rows.append((int(m.group(1), 16), m.group(2), m.group(3), int(m.group(4), 16) if m.group(4) else None))
+    _, rows = deob_trace(dump, TEXT, handlers[native], n, calls, BASE)
+    return rows
+
+
+def deob_addr(addr, n=200, calls=False):
+    _, rows = deob_trace(dump, TEXT, addr, n, calls, BASE)
     return rows
 
 
@@ -41,10 +42,11 @@ def calls(rows):
 
 
 # --- encrypted pool pointers: every `and cl, 0x1f; add cl, k2` decode site in the game ---
+POOL_PAT = re.compile(rb'\x80\xe1\x1f\x80\xc1(.)', re.S)
 pools = {}
 for s, e in TEXT:
-    for m in re.finditer(rb'\x80\xe1\x1f\x80\xc1(.)', dump[s:e], re.S):
-        p, k2 = s + m.start(), m.group(1)[0]
+    for m in POOL_PAT.finditer(dump, s, e):
+        p, k2 = m.start(), m.group(1)[0]
         for back in range(64, 40, -1):
             ins = list(md.disasm(dump[p - back:p], p - back))
             if not ins or ins[-1].address + ins[-1].size != p: continue
@@ -86,11 +88,7 @@ else: missing.append('handle_to_ptr')
 
 # --- vehicle pool and pointer -> handle: GET_ALL_VEHICLES walks the pool and converts each vehicle ---
 worker = calls(deob('GET_ALL_VEHICLES', 40, calls=False))
-rows = []
-if worker:
-    out = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'deob.py'), sys.argv[1], hex(worker[0]), '200'],
-                         capture_output=True, text=True).stdout
-    rows = [l.split(None, 2) for l in out.splitlines() if re.match(r'\s+[0-9a-f]{8}  ', l)]
+rows = deob_addr(worker[0], 200, calls=False) if worker else []
 vp = [r for r in rows if r[1] == 'mov' and 'qword ptr [rip' in r[2]]
 if vp: found['vehicle_pool'] = vp[0][2].split('[')[-1].rstrip(']').replace('0x', '')
 else: missing.append('vehicle_pool')
@@ -101,14 +99,14 @@ else: missing.append('ptr_to_handle')
 
 # --- script handle pool: the encrypted pool pointer-to-handle decodes; it asserts (int3) when full ---
 if 'ptr_to_handle' in found:
-    out = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'deob.py'), sys.argv[1], found['ptr_to_handle'], '120', '--calls'],
-                         capture_output=True, text=True).stdout
-    put_pool('guid_pool', {int(a, 16) for a in re.findall(r'; \[(0x[0-9a-f]+)\]', out) if int(a, 16) in pool_of})
+    ptr_rows = deob_addr(int(found['ptr_to_handle'], 16), 120, calls=True)
+    put_pool('guid_pool', {a for *_, a in ptr_rows if a in pool_of})
 else: missing.append('guid_pool')
 
 # --- globals: scrThread::Run passes the block array to the interpreter: lea rdx,[globals]; mov r8,rbx; mov r9,r14; call ---
-g = [s + m.start() + 7 + struct.unpack('<i', m.group(1))[0]
-     for s, e in TEXT for m in re.finditer(rb'\x48\x8d\x15(.{4})(?:\x49\x89\xd8|\x4c\x8b\xc3)(?:\x4d\x89\xf1|\x4d\x8b\xce)\xe8', dump[s:e], re.S)]
+GLOBALS_PAT = re.compile(rb'\x48\x8d\x15(.{4})(?:\x49\x89\xd8|\x4c\x8b\xc3)(?:\x4d\x89\xf1|\x4d\x8b\xce)\xe8', re.S)
+g = [m.start() + 7 + struct.unpack('<i', m.group(1))[0]
+     for s, e in TEXT for m in GLOBALS_PAT.finditer(dump, s, e)]
 if len(set(g)) == 1: found['globals'] = f'{g[0]:x}'
 else: missing.append('globals')
 

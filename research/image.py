@@ -1,10 +1,19 @@
 # Load a game image dump (tools/dump/openv-dump.exe output) and find its executable sections from the PE
 # headers, so no script hardcodes section ranges for one game build.
 # The dump path comes from $OPENV_DUMP, defaulting to the 1158.16 research dump.
-import os, struct
+import mmap, os, struct
 
 BASE = 0x140000000
 PATH = os.environ.get('OPENV_DUMP', 'research/dumps/1158.16-a.bin')
+_DUMP_FILE = None
+
+
+def _open_dump(path):
+    global _DUMP_FILE
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return b''
+    _DUMP_FILE = open(path, 'rb')
+    return mmap.mmap(_DUMP_FILE.fileno(), 0, access=mmap.ACCESS_READ)
 
 
 def text_sections(dump):
@@ -39,5 +48,5 @@ def file_version(dump):
     return ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff
 
 
-dump = open(PATH, 'rb').read() if os.path.exists(PATH) else b''
+dump = _open_dump(PATH)
 TEXT = text_sections(dump) if dump else []
