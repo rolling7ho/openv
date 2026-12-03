@@ -17,33 +17,43 @@ def _open_dump(path):
 
 
 def text_sections(dump):
+    if len(dump) < 0x40: return []
     pe = struct.unpack_from('<I', dump, 0x3c)[0]
+    if pe + 24 > len(dump): return []
     count, opt = struct.unpack_from('<H', dump, pe + 6)[0], struct.unpack_from('<H', dump, pe + 20)[0]
     out = []
     for i in range(count):
         s = pe + 24 + opt + 40 * i
+        if s + 40 > len(dump): break
         vsize, va = struct.unpack_from('<II', dump, s + 8)
         if struct.unpack_from('<I', dump, s + 36)[0] & 0x20000000:   # IMAGE_SCN_MEM_EXECUTE
-            out.append((va, va + vsize))
+            end = min(va + vsize, len(dump))
+            if va < end:
+                out.append((va, end))
     return out
 
 
 def data_sections(dump):
+    if len(dump) < 0x40: return []
     pe = struct.unpack_from('<I', dump, 0x3c)[0]
+    if pe + 24 > len(dump): return []
     count, opt = struct.unpack_from('<H', dump, pe + 6)[0], struct.unpack_from('<H', dump, pe + 20)[0]
     out = []
     for i in range(count):
         s = pe + 24 + opt + 40 * i
+        if s + 40 > len(dump): break
         vsize, va = struct.unpack_from('<II', dump, s + 8)
         if struct.unpack_from('<I', dump, s + 36)[0] & 0x80000000:   # IMAGE_SCN_MEM_WRITE
-            out.append((va, va + vsize))
+            end = min(va + vsize, len(dump))
+            if va < end:
+                out.append((va, end))
     return out
 
 
 def file_version(dump):
     """FileVersion from the VS_FIXEDFILEINFO in the image's resources, as (major, minor, build, minor2)."""
     i = dump.find(struct.pack('<I', 0xFEEF04BD))
-    if i < 0: return None
+    if i < 0 or i + 16 > len(dump): return None
     ms, ls = struct.unpack_from('<II', dump, i + 8)
     return ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff
 

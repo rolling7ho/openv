@@ -8,7 +8,7 @@ for u, v in addr.items():
         if reg[u]['handler'] == v['handler']: agree += 1
         else: disagree += 1
     elif v['hash'] not in taken:
-        out[u] = dict(v, conf=v['conf'] if v['conf'] == 'anchor' else 'low'); added += 1
+        out[u] = dict(v, conf=v['conf'] if v['conf'] == 'anchor' else 'low'); taken.add(v['hash']); added += 1
 print(f'both passes mapped: agree {agree}, disagree {disagree}; filled from address pass: {added}; total {len(out)}')
 print(collections.Counter(v['conf'] for v in out.values()))
 json.dump({'build': sys.argv[4] if len(sys.argv) > 4 else '1158.16', 'natives': out}, open(sys.argv[3], 'w'), indent=0)

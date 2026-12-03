@@ -28,8 +28,9 @@ else:
 calls = set()
 for s, e in TEXT:
     pos = s
-    while True:
-        o = dump.find(b'\xe8', pos, e)
+    search_end = min(e, len(dump) - 4)
+    while pos < search_end:
+        o = dump.find(b'\xe8', pos, search_end)
         if o < 0:
             break
         if o + 5 + struct.unpack_from('<i', dump, o + 1)[0] == REG:

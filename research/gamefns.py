@@ -15,14 +15,16 @@ from deob import deob_trace
 import capstone
 
 md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-RIP = re.compile(r'\[rip ([+-]) (0x[0-9a-f]+)\]')
+RIP = re.compile(r'\[rip(?: ([+-]) (0x[0-9a-f]+|\d+))?\]')
 handlers = {v['name']: int(v['handler'], 16) for v in json.load(open(sys.argv[2]))['natives'].values()}
 found, missing = {}, []
 
 
 def rip_abs(ins):
     m = RIP.search(ins.op_str)
-    return ins.address + ins.size + int(m.group(2), 16) * (1 if m.group(1) == '+' else -1) if m else None
+    if not m: return None
+    if m.group(1) is None: return ins.address + ins.size
+    return ins.address + ins.size + int(m.group(2), 0) * (1 if m.group(1) == '+' else -1)
 
 
 def deob(native, n=1500, calls=True):
@@ -38,7 +40,7 @@ def deob_addr(addr, n=200, calls=False):
 
 
 def calls(rows):
-    return [int(o, 16) - 0x140000000 for _, mn, o, _ in rows if mn == 'call' and o.startswith('0x')]
+    return [int(o, 16) - BASE for _, mn, o, _ in rows if mn == 'call' and o.startswith('0x')]
 
 
 # --- encrypted pool pointers: every `and cl, 0x1f; add cl, k2` decode site in the game ---
@@ -48,12 +50,14 @@ for s, e in TEXT:
     for m in POOL_PAT.finditer(dump, s, e):
         p, k2 = m.start(), m.group(1)[0]
         for back in range(64, 40, -1):
+            if p - back < 0: continue
             ins = list(md.disasm(dump[p - back:p], p - back))
             if not ins or ins[-1].address + ins[-1].size != p: continue
             loads, flag, A, k1 = {}, None, None, None
             for i in ins:
                 a = rip_abs(i)
-                if a is not None and i.mnemonic == 'mov' and 'qword' in i.op_str: loads[i.op_str.split(',')[0]] = a
+                if a is not None and i.mnemonic == 'mov' and 'qword' in i.op_str and not i.op_str.startswith('qword'):
+                    loads[i.op_str.split(',')[0]] = a
                 elif a is not None and i.mnemonic == 'movzx' and 'byte' in i.op_str: flag = a
                 elif i.mnemonic == 'rol' and i.op_str.split(', ')[0] in loads and i.op_str.split(', ')[1] not in ('0x20', 'cl'):
                     A, k1 = loads[i.op_str.split(', ')[0]], int(i.op_str.split(', ')[1], 16)
@@ -89,12 +93,12 @@ else: missing.append('handle_to_ptr')
 # --- vehicle pool and pointer -> handle: GET_ALL_VEHICLES walks the pool and converts each vehicle ---
 worker = calls(deob('GET_ALL_VEHICLES', 40, calls=False))
 rows = deob_addr(worker[0], 200, calls=False) if worker else []
-vp = [r for r in rows if r[1] == 'mov' and 'qword ptr [rip' in r[2]]
-if vp: found['vehicle_pool'] = vp[0][2].split('[')[-1].rstrip(']').replace('0x', '')
+vp = [r for r in rows if r[1] == 'mov' and 'qword ptr [rip' in r[2] and r[3] is not None]
+if vp: found['vehicle_pool'] = f'{vp[0][3]:x}'
 else: missing.append('vehicle_pool')
 for i, r in enumerate(rows[:-1]):      # `call conv` followed by storing eax into the output array
-    if r[1] == 'call' and rows[i + 1][1] == 'mov' and rows[i + 1][2].startswith('dword ptr [') and rows[i + 1][2].endswith('eax'):
-        found['ptr_to_handle'] = f'{int(r[2], 16) - 0x140000000:x}'; break
+    if r[1] == 'call' and r[2].startswith('0x') and rows[i + 1][1] == 'mov' and rows[i + 1][2].startswith('dword ptr [') and rows[i + 1][2].endswith('eax'):
+        found['ptr_to_handle'] = f'{int(r[2], 16) - BASE:x}'; break
 else: missing.append('ptr_to_handle')
 
 # --- script handle pool: the encrypted pool pointer-to-handle decodes; it asserts (int3) when full ---
